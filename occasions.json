@@ -1,0 +1,9 @@
+{
+  "yearly": {
+    "01-01": {"kind": "holiday", "label": "New Year"},
+    "08-14": {"kind": "birthday", "label": "Dad"}
+  },
+  "dates": {
+    "2027-03-10": {"kind": "eid", "label": "Eid Mubarak"}
+  }
+}

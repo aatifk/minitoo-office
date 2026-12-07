@@ -1,0 +1,21 @@
+# Source for /config/packages/minitoo_desk.yaml on Home Assistant.
+# Both commands post to the MiniToo desk display watcher on the Mac mini.
+# minitoo_notice: title (required), detail, icon (bell, box or info), seconds (5 to 600), source.
+# minitoo_weather: condition (a weather entity's state) and elevation (the sun's, in degrees), for the office window.
+# Docs: README.md, Notices and weather
+rest_command:
+  minitoo_notice:
+    url: "http://YOUR-MAC-IP:18840/notice"
+    method: post
+    content_type: "application/json"
+    timeout: 5
+    payload: >-
+      {{ {"title": title, "detail": detail | default(""), "icon": icon | default("info"),
+          "seconds": seconds | default(45), "source": source | default("")} | tojson }}
+  minitoo_weather:
+    url: "http://YOUR-MAC-IP:18840/weather"
+    method: post
+    content_type: "application/json"
+    timeout: 5
+    payload: >-
+      {{ {"condition": condition, "elevation": elevation} | tojson }}
