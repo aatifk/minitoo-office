@@ -422,8 +422,13 @@ def show_updates(updates, deadline, send, address=None, notices=None):
                     if address:
                         record_transfer(spec, states, send, receipt, str(exc))
                     print(f"MiniToo unavailable. Retrying in {delay}s. {exc}", file=sys.stderr, flush=True)
-                    close_display()
-                    connected, previous, shown = False, None, None
+                    # The helper exits when the link drops. While it runs, the speaker is reachable
+                    # but ignoring display commands (as in call mode); a reconnect would not help
+                    # and makes the speaker chime, so keep the link and retry the send.
+                    if not helper_available():
+                        close_display()
+                        connected = False
+                    previous, shown = None, None
                     pause, delay = delay, min(delay * 2, 120)
                 else:
                     if address:
