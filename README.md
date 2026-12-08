@@ -56,6 +56,8 @@ This is shared as-is, as a reference. I'm not promising support.
 
 It is macOS only. The MiniToo protocol is reverse-engineered and unofficial. Keep the Divoom phone app closed while this runs, or it takes the connection.
 
+Don't use a Bluetooth microphone on the Mac while this runs (AirPods during dictation, for example). macOS treats it as a call and tells the MiniToo, which stops updating the screen and drops its USB audio until the call ends. Sometimes the call doesn't end on its own, and `sudo pkill bluetoothd` clears it.
+
 ## Setup
 
 I have not tested these steps on a clean machine.
