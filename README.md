@@ -88,7 +88,11 @@ The folder has to be `~/.local/share/minitoo-desk`; `service.py` checks for it.
 
 ### Notices and weather
 
-While it runs, the watcher listens on port 18840 for posts from your home network. It takes no password, because all it can do is draw on the display.
+The watcher listens on IPv4 port 18840, **loopback only by default**. Edit `notice-access.json` beside `desk.py` to add only the Mac's specific LAN/Tailscale addresses to `bind`, and the exact IPv4 addresses of permitted callers (for example, Home Assistant) to `trusted`. Restart the watcher after changing it. Missing configuration stays loopback-only; malformed configuration disables the listener. Wildcards, hostnames and CIDR ranges are rejected. An address anywhere in `100.64.0.0/10` is not proof of membership in your tailnet.
+
+Loopback and explicitly trusted callers need no token. Every other caller receives 403 unless the watcher has a non-empty `MINITOO_NOTICE_TOKEN` environment variable and the request supplies an `Authorization` header containing `Bearer`, a space and the same token. The notice CLI uses the same variable. Provision tokens through your normal credential manager/launcher, not this repository. Use a private encrypted path (such as Tailscale) for token traffic; this HTTP listener does not provide TLS. Keep the allowlist in step with device re-enrolment/IP changes; subnet-router SNAT makes the router, not the original device, the apparent caller, so do not trust its LAN IP blindly.
+
+Only POST `/notice` (post or clear a bounded text notice) and `/weather` (change the window's weather/light) are supported. There is no arbitrary scene selector, shell command or status-reader API. The listener does not drive the SSH-based activity readers.
 
 ```sh
 ./desk.py notice "Package" "At the front door" --icon box --seconds 120
@@ -99,6 +103,10 @@ curl -X POST http://YOUR-MAC-IP:18840/weather -H 'Content-Type: application/json
 ```
 
 `icon` is `bell`, `box` or `info`. `condition` is a Home Assistant weather state and `elevation` is the sun's, in degrees. [home-assistant/minitoo_desk.yaml](home-assistant/minitoo_desk.yaml) has the two REST commands; call them from your own automations.
+
+### Tests
+
+Run `python3 -m unittest test_notices -v` from this folder. These tests cover exact-address configuration, denied CGNAT/private sources, bearer tokens, forwarded-header spoofing, notice/weather HTTP routes, notice limits and scene priority without Bluetooth or SSH.
 
 ## Making your own characters and stations
 

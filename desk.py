@@ -4,6 +4,7 @@ import argparse
 import datetime
 from contextlib import closing
 import fcntl
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -42,7 +43,7 @@ WEATHERS = {"sunny": "clear", "clear-night": "clear", "partlycloudy": "partly", 
             "snowy": "snow", "snowy-rainy": "snow", "windy": "wind", "windy-variant": "wind"}
 CHIMES = {"eve": (659.26, 987.77), "friday": (783.99, 523.25)}  # two notes each: Eve rises, Friday falls
 LAST_CHIME = RUNTIME / "last-chime.json"
-TAILNET = ipaddress.ip_network("100.64.0.0/10")
+NOTICE_ACCESS = ROOT / "notice-access.json"
 
 
 def verified_target():
@@ -333,13 +334,50 @@ def save_weather(payload):
     staged.replace(WEATHER)
 
 
-def serve_notices(notices):
-    """Accept POST /notice and /weather from the home network. Text and sky on a desk display need no secret."""
+def notice_access(path=None):
+    """Only explicit IPv4 interfaces and caller addresses; a missing file stays local."""
+    try:
+        config = json.loads((path or NOTICE_ACCESS).read_text())
+    except FileNotFoundError:
+        config = {}
+    if not isinstance(config, dict) or set(config) - {"bind", "trusted"}:
+        raise ValueError("Notice access needs bind and trusted address lists")
+    result = []
+    for key, default in (("bind", ["127.0.0.1"]), ("trusted", [])):
+        values = config.get(key, default)
+        if not isinstance(values, list) or (key == "bind" and not values):
+            raise ValueError("Notice %s must be an address list" % key)
+        addresses = []
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError("Notice addresses must be IPv4 literals")
+            address = ipaddress.IPv4Address(value)
+            if address.is_unspecified or address.is_multicast or str(address) == "255.255.255.255":
+                raise ValueError("Notice addresses must name specific interfaces or callers")
+            addresses.append(str(address))
+        result.append(tuple(dict.fromkeys(addresses)))
+    return result[0], frozenset(result[1])
+
+
+def notice_authorized(caller, authorization, trusted, token):
+    """CGNAT/private space is not identity. Ignore forwarded client-IP headers."""
+    if ipaddress.ip_address(caller).is_loopback or caller in trusted:
+        return True
+    return bool(token) and hmac.compare_digest(authorization.encode(), ("Bearer " + token).encode())
+
+
+def serve_notices(notices, access=None, port=NOTICE_PORT):
+    """Accept only configured callers or a bearer token on specific IPv4 interfaces."""
+    binds, trusted = access if access is not None else notice_access()
+    token = os.environ.get("MINITOO_NOTICE_TOKEN", "")
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(5)
+
         def do_POST(self):
             try:
-                caller = ipaddress.ip_address(self.client_address[0])
-                if not (caller.is_private or caller.is_loopback or caller in TAILNET):
+                if not notice_authorized(self.client_address[0], self.headers.get("Authorization", ""), trusted, token):
                     return self.answer(403)
                 route = self.path.rstrip("/")
                 if route not in ("/notice", "/weather"):
@@ -366,16 +404,28 @@ def serve_notices(notices):
         def log_message(self, *args):
             pass
 
-    server = ThreadingHTTPServer(("0.0.0.0", NOTICE_PORT), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    servers = []
+    try:
+        for host in binds:
+            servers.append(ThreadingHTTPServer((host, port), Handler))
+    except OSError:
+        for server in servers:
+            server.server_close()
+        raise
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    return servers
 
 
 def send_notice(args):
     payload = {"title": args.text[0], "detail": " ".join(args.text[1:]), "icon": args.icon,
                "seconds": args.seconds, "source": args.source} if args.text else {"clear": True}
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("MINITOO_NOTICE_TOKEN", "")
+    if token:
+        headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request("http://%s:%d/notice" % (args.host, NOTICE_PORT),
-                                     data=json.dumps(payload).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
+                                     data=json.dumps(payload).encode(), method="POST", headers=headers)
     urllib.request.urlopen(request, timeout=5).close()
 
 
@@ -512,13 +562,18 @@ def main():
             showcase(send)
             time.sleep(args.preview_seconds)
         deadline = time.monotonic() + args.live_seconds if args.live_seconds else None
-        notices = Notices()
+        notices, servers = Notices(), []
         try:
-            serve_notices(notices)
-        except OSError as exc:
+            servers = serve_notices(notices)
+        except (OSError, ValueError) as exc:
             print(f"House notices are off. {exc}", file=sys.stderr, flush=True)
-        with closing(snapshots()) as updates:
-            show_updates(updates, deadline, send, address, notices)
+        try:
+            with closing(snapshots()) as updates:
+                show_updates(updates, deadline, send, address, notices)
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
         if args.mode == "live" and deadline is not None:
             showcase(send)
 
