@@ -2,7 +2,7 @@
 """Drive the MiniToo from Eve and Friday's activity and house notices, or play the artwork as a demo."""
 import argparse
 import datetime
-from contextlib import closing
+from contextlib import closing, suppress
 import fcntl
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +21,9 @@ import time
 import urllib.request
 import wave
 
-from events.status import eve_status, friday_status, snapshots
+from buttons import Buttons, HELPER, Remote
+from events.status import current, snapshots
+from resident import Rotation, TextCache, choose as choose_resident, load_catalogue
 
 ROOT = Path(__file__).resolve().parent
 DISPLAY = ROOT / "transport/display.py"
@@ -43,6 +45,7 @@ WEATHERS = {"sunny": "clear", "clear-night": "clear", "partlycloudy": "partly", 
             "snowy": "snow", "snowy-rainy": "snow", "windy": "wind", "windy-variant": "wind"}
 CHIMES = {"eve": (659.26, 987.77), "friday": (783.99, 523.25)}  # two notes each: Eve rises, Friday falls
 LAST_CHIME = RUNTIME / "last-chime.json"
+URGENT = RUNTIME / "urgent"  # touched for a new question or notice; transport/display.py reads it
 NOTICE_ACCESS = ROOT / "notice-access.json"
 
 
@@ -82,7 +85,7 @@ def words(state, now, turn=0):
     else:
         count = " +%d" % state["more"] if state.get("more") else ""
     where = ((state.get("where") or "") + count).strip()
-    entry = {"detail": state.get("title") or "", "where": where}
+    entry = {"detail": state.get("title") or "", "where": where, "chat": state.get("id") or ""}
     if state["state"] == "waiting":
         entry.update(ask=state.get("ask") or "YOUR TURN", clock=span(state.get("since"), now))
     elif state["state"] == "done":
@@ -162,6 +165,8 @@ def identity(spec):
 
 def caption(spec):
     """One line for the transfer log, such as 'eve BROWSING 4M'."""
+    if "clock_id" in spec:
+        return "%s %d: %s" % (spec["scene"], spec["clock_id"], spec["text"])
     if spec["scene"] == "notice":
         return "notice " + spec["notice"].get("title", "")
     parts = [spec["scene"]]
@@ -172,7 +177,9 @@ def caption(spec):
 
 
 def display(*args):
-    result = subprocess.run([str(DISPLAY), *map(str, args)], capture_output=True, text=True, timeout=55)
+    # A smooth loop the speaker does not confirm is sent twice within one command, about a minute at worst.
+    limit = 90 if args[0] in TRANSPORTS else 55
+    result = subprocess.run([str(DISPLAY), *map(str, args)], capture_output=True, text=True, timeout=limit)
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout).strip() or "MiniToo display command failed")
     output = result.stdout.strip()
@@ -210,6 +217,9 @@ def record_transfer(spec, states, send, receipt, error=None):
         "shown": caption(spec), "transport": send,
         "acknowledged": receipt.startswith("MiniToo acknowledged "),
     }
+    if "clock_id" in spec:
+        event["clock_id"] = spec["clock_id"]
+        event["submitted"] = bool(receipt) and not error  # faces have no device receipt
     event["detail"] = (error or receipt)[:320]
     history = saved.get("recent_changes", [])
     for observation in (saved.get("latest_attempt"), event):
@@ -291,6 +301,12 @@ def announce(states, chimed, sounds):
             chimed.pop(agent, None)  # a status hiccup must not repeat the chime for the same question
 
 
+def flag_urgent():
+    """Tell an upload under way to skip its slow retry: a question or notice is waiting behind it."""
+    with suppress(OSError):
+        URGENT.touch()
+
+
 class Notices:
     """House notices posted to the watcher. The newest one owns the screen until it expires."""
 
@@ -311,6 +327,8 @@ class Notices:
             entry = (entry, time.monotonic() + min(600, max(5, int(payload.get("seconds") or 45))))
         with self._lock:
             self._current = entry
+        if entry:
+            flag_urgent()
         self.wake.set()
 
     def current(self):
@@ -436,62 +454,174 @@ def close_display():
         print("Closing MiniToo:", exc, file=sys.stderr, flush=True)
 
 
-def show_updates(updates, deadline, send, address=None, notices=None):
-    previous = shown = states = None
-    sent_at = 0.0
+def resident_settings(address):
+    if address:  # only the verified login watcher targets this card, not manual demos
+        try:
+            return load_catalogue()
+        except (OSError, ValueError) as exc:
+            print(f"Using live scenes: {exc}", file=sys.stderr, flush=True)
+    return None, {}
+
+
+def update_resident(spec, device_id, rotation, titles):
+    """Send only if the face or its title changed. A selection has no device receipt."""
+    clock_id, text = spec["clock_id"], spec["text"]
+    selecting = clock_id != rotation.clock_id
+    changed = titles.changed(clock_id, text)
+    if not selecting and not changed:
+        return ""
+    command = "face" if selecting else "face-text"
+    args = ["--text=" + text] if changed else []
+    receipt = display(command, device_id, clock_id, *args)
+    if selecting:
+        rotation.selected(spec["scene"], clock_id, time.monotonic())
+    if changed:
+        titles.submitted(clock_id, text)
+    return receipt
+
+
+def open_chat(address):
+    """Bring the chat on the display up on this Mac."""
+    try:
+        subprocess.run(["/usr/bin/open", address], capture_output=True, timeout=10, check=True)
+        print("Opened", address.split("?")[0], flush=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("Could not open the chat:", exc, file=sys.stderr, flush=True)
+
+
+def show_updates(updates, deadline, send, address=None, notices=None, buttons=None):
+    previous = shown = latest = poll_error = None
+    sent_at = retry_at = 0.0
     delay = 5
-    turn = 0  # counts scenes sent, so chats that share an agent alternate strictly
-    connected = woken = False
+    turn = 0  # count live renders, so the fallback still alternates working chats
+    connected = False
     wake = notices.wake if notices else threading.Event()
+    stopped = threading.Event()
     chimed, sounds = {}, {agent: write_chime(agent) for agent in AGENTS}
+    remote, on_screen = Remote(), None
+    rotation = Rotation()
+    device_id, catalogue = resident_settings(address)
+    titles = TextCache(RUNTIME / "resident-text.json") if catalogue else None
+
+    def poll():
+        # SSH/SQLite can take seconds. Give the display thread its own loop clock.
+        nonlocal latest, poll_error
+        asking = set()
+        try:
+            with closing(updates):
+                for snapshot in updates:
+                    now_asking = {agent for agent in AGENTS if snapshot[agent]["state"] == "waiting"}
+                    if now_asking - asking:
+                        flag_urgent()
+                    asking = now_asking
+                    latest = snapshot
+                    wake.set()
+                    if stopped.wait(5):
+                        break
+        except Exception as exc:
+            poll_error = exc  # preserve the watcher's error/restart behavior
+            wake.set()
+
+    reader = threading.Thread(target=poll, name="desk-activity", daemon=True)
+    reader.start()
     try:
         while deadline is None or time.monotonic() < deadline:
-            if states is None or not woken:
-                states = next(updates)  # a notice that just arrived is shown before the next poll
-                announce(states, chimed, sounds)
+            wake.clear()
+            if poll_error is not None:
+                raise poll_error
+            states = latest
+            notice = notices.current() if notices else None
+            if states is None and not notice:
+                wake.wait(5 if deadline is None else max(0, min(5, deadline - time.monotonic())))
+                continue
+            states = states or {agent: {"state": "unknown"} for agent in AGENTS}
+            announce(states, chimed, sounds)
+            visible, place = states, None
+            if buttons:
+                stamp = time.time()
+                visible, place = remote.view(states, stamp)
+                for button in buttons.take():
+                    action = remote.press(button, states, notice, on_screen, stamp)
+                    if action == "clear":
+                        notices.post({"clear": True})
+                        notice = notices.current()
+                    elif action:
+                        open_chat(action)
+                    visible, place = remote.view(states, stamp)
+                    shown = None  # what was picked goes out now, not at the next redraw
+                buttons.claim(remote.claims(states, notice, buttons.playing))
             now = datetime.datetime.now().astimezone()
-            spec = plan(states, notices.current() if notices else None, now.timestamp(), turn)
-            scene = identity(spec)
-            key = json.dumps([spec, now.strftime("%Y%m%d%H%M") if spec["scene"] in CLOCKS else ""], sort_keys=True)
-            pause = 5
+            tick = time.monotonic()
             if connected and not helper_available():
                 connected, previous, shown = False, None, None
-            # Words change often. An agent's scene stays put for a while so the display is calm.
-            settled = (scene == shown and spec["scene"] not in CLOCKS + ("notice",)
-                       and time.monotonic() - sent_at < REFRESH)
-            if key != previous and not settled:
+                rotation.reset()
+            resident = choose_resident(states, notice, now, catalogue) if catalogue else None
+            clock = None
+            if resident:
+                spec, variants = resident
+                if tick >= retry_at:
+                    clock = rotation.target(spec["scene"], variants, tick)
+                if clock:
+                    spec["clock_id"] = clock["clock_id"]
+                pending = bool(clock)
+            else:
+                spec = plan(visible, notice, now.timestamp(), turn if place is None else place)
+                spec = remote.dress(spec, now.timestamp())
+                scene = identity(spec)
+                key = json.dumps([spec, now.strftime("%Y%m%d%H%M") if spec["scene"] in CLOCKS else ""], sort_keys=True)
+                settled = (scene == shown and spec["scene"] not in CLOCKS + ("notice",) and tick - sent_at < REFRESH)
+                pending = key != previous and not settled
+            if pending and tick >= retry_at:
                 receipt = ""
+                transport = "face" if resident else send
                 try:
                     if not connected:
                         display("connect", *(["--mac", address] if address else []))
                         connected = True
-                    receipt = update_scene(spec, now, send)
-                    if address and not receipt.startswith("MiniToo acknowledged "):
-                        raise RuntimeError("Missing MiniToo transfer receipt. " + receipt)
+                    if resident:
+                        receipt = update_resident(spec, device_id, rotation, titles)
+                        previous, shown = None, None  # the last live upload is no longer on screen
+                    else:
+                        rotation.interrupt()  # even an upload without a receipt may replace a face
+                        receipt = update_scene(spec, now, send)
+                        if address and not receipt.startswith("MiniToo acknowledged "):
+                            raise RuntimeError("Missing MiniToo transfer receipt. " + receipt)
+                        previous, shown, sent_at = key, scene, time.monotonic()
+                        on_screen = spec
+                        turn += 1
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     if address:
-                        record_transfer(spec, states, send, receipt, str(exc))
+                        record_transfer(spec, states, transport, receipt, str(exc))
                     print(f"MiniToo unavailable. Retrying in {delay}s. {exc}", file=sys.stderr, flush=True)
-                    # The helper exits when the link drops. While it runs, the speaker is reachable
-                    # but ignoring display commands (as in call mode); a reconnect would not help
-                    # and makes the speaker chime, so keep the link and retry the send.
+                    # Keep a working link: reconnecting makes the speaker chime.
                     if not helper_available():
                         close_display()
                         connected = False
+                        rotation.reset()
                     previous, shown = None, None
-                    pause, delay = delay, min(delay * 2, 120)
+                    retry_at, delay = time.monotonic() + delay, min(delay * 2, 120)
                 else:
-                    if address:
-                        record_transfer(spec, states, send, receipt)
-                    previous, shown, sent_at, delay = key, scene, time.monotonic(), 5
-                    turn += 1
+                    if address and receipt:
+                        record_transfer(spec, states, transport, receipt)
+                    retry_at, delay = 0.0, 5
+            tick = time.monotonic()
+            until = tick + 5  # also checks notice expiry and helper health when activity is quiet
+            if resident:
+                due = rotation.due(spec["scene"])
+                if due is not None:
+                    until = min(until, max(due, retry_at))
+            if retry_at > tick:
+                until = min(until, retry_at)
             if deadline is not None:
-                pause = min(pause, max(0, deadline - time.monotonic()))
-            woken = wake.wait(pause)
-            wake.clear()
+                until = min(until, deadline)
+            wake.wait(max(0, until - tick))
     finally:
+        stopped.set()
+        if buttons:
+            buttons.close()
         if connected:
             close_display()
+        reader.join(timeout=6)
 
 
 def showcase(send):
@@ -541,10 +671,17 @@ def main():
     if not 0 <= args.preview_seconds <= 300:
         parser.error("--preview-seconds must be between 0 and 300")
     if args.mode == "status":
-        states = {"eve": eve_status(), "friday": friday_status()}
-        spec = plan(states)
+        states = current()
+        try:
+            target = verified_target()
+        except (OSError, ValueError):
+            target = None
+        _, catalogue = resident_settings(target[1] if target else None)
+        selection = choose_resident(states, None, datetime.datetime.now(), catalogue)
+        spec = selection[0] if selection else plan(states)
+        shown = spec["text"] if selection else caption(spec)
         print(json.dumps({"eve": states["eve"]["state"], "friday": states["friday"]["state"],
-                          "scene": spec["scene"], "shown": caption(spec), "detail": states}))
+                          "scene": spec["scene"], "shown": shown, "resident": bool(selection), "detail": states}))
         return
     RUNTIME.mkdir(exist_ok=True)
     with (RUNTIME / "running.lock").open("a+") as lock:
@@ -567,9 +704,14 @@ def main():
             servers = serve_notices(notices)
         except (OSError, ValueError) as exc:
             print(f"House notices are off. {exc}", file=sys.stderr, flush=True)
+        buttons = None
+        if address:
+            try:
+                buttons = Buttons(notices.wake)
+            except OSError as exc:
+                print(f"The buttons keep their usual jobs. {exc}", file=sys.stderr, flush=True)
         try:
-            with closing(snapshots()) as updates:
-                show_updates(updates, deadline, send, address, notices)
+            show_updates(snapshots(), deadline, send, address, notices, buttons)
         finally:
             for server in servers:
                 server.shutdown()

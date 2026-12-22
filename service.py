@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from desk import LAST_CHIME, TRANSPORTS, last_transfer, verified_target
 
@@ -79,6 +80,12 @@ def stop():
     ctl("disable", JOB)
     if loaded():
         ctl("bootout", JOB)
+        # The watcher closes the Bluetooth link first. Until it has gone, a start would find it loaded and do nothing.
+        for _ in range(60):
+            if not loaded():
+                return
+            time.sleep(.25)
+        raise RuntimeError("The watcher is still shutting down. Try again in a moment.")
 
 
 def main():

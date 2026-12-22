@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print local status metadata for the MiniToo. See README.md for coverage."""
+"""Print Eve and Friday's status for the MiniToo. See README.md for coverage."""
 import argparse
 import contextlib
 import json
@@ -11,10 +11,16 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from .hermes import classify_kind
+else:  # also runnable as ./events/status.py
+    from hermes import classify_kind
+
 CODEX = pathlib.Path.home() / ".codex"
 FRIDAY_ROOT = "/path/to/your/agent/workspace"
-EVE_READER = pathlib.Path(__file__).with_name("eve.py")
+HERMES_READER = pathlib.Path(__file__).with_name("hermes.py")
 STATES = {"busy", "waiting", "done", "idle", "unknown"}
+AGENTS = ("eve", "friday")
 STALE = 1800        # an in-progress turn or an open question left this long counts as abandoned
 DONE_HOLD = 600     # keep "done" on screen this long after a turn ends
 DONE_MIN_TURN = 60  # and only for a turn long enough to have walked away from
@@ -30,19 +36,22 @@ SERVERS = ((("home-assistant", "homeassistant", "homeclaw", "zigbee2mqtt", "mqtt
 TOOL_ITEMS = tuple(VERBS) + ("mcpToolCall", "dynamicToolCall")
 
 
-def friday_verb(db, thread, turn):
-    """Name the newest tool step of a turn. Only the item type and MCP server name are read."""
-    row = db.execute("""
-        SELECT item_type, CASE WHEN item_type='mcpToolCall' THEN json_extract(item_json, '$.server') END
+def friday_work(db, thread, turn, title):
+    """Use recent item types and MCP server/tool names, never arguments or work text."""
+    rows = db.execute("""
+        SELECT item_type,
+               CASE WHEN item_type='mcpToolCall' THEN json_extract(item_json, '$.server') END,
+               CASE WHEN item_type='mcpToolCall' THEN json_extract(item_json, '$.tool') END
         FROM history.thread_items WHERE thread_id=? AND turn_id=? AND item_type IN (%s)
-        ORDER BY rollout_ordinal DESC LIMIT 1
-    """ % ",".join("?" for _ in TOOL_ITEMS), (thread, turn, *TOOL_ITEMS)).fetchone()
-    if not row:
-        return "THINKING"
-    if row[0] in VERBS:
-        return VERBS[row[0]]
-    server = (row[1] or "").lower()
-    return next((verb for names, verb in SERVERS if any(name in server for name in names)), "WORKING")
+        ORDER BY rollout_ordinal DESC LIMIT 32
+    """ % ",".join("?" for _ in TOOL_ITEMS), (thread, turn, *TOOL_ITEMS)).fetchall()
+    if not rows:
+        return "THINKING", classify_kind(title)
+    item, newest_server, _ = rows[0]
+    server = (newest_server or "").lower()
+    verb = VERBS.get(item) or next((v for names, v in SERVERS if any(n in server for n in names)), "WORKING")
+    signals = (name for row in rows for name in row if isinstance(name, str))
+    return verb, classify_kind(title, signals)
 
 
 def friday_question(db, thread):
@@ -80,8 +89,8 @@ def codex_databases():
     return db
 
 
-def friday_status():
-    """Describe Friday from the projected latest turn of each unarchived Friday Desktop conversation."""
+def codex_status():
+    """Describe Friday in Codex from the projected latest turn of each unarchived Friday Desktop conversation."""
     try:
         with contextlib.closing(codex_databases()) as db:
             now = time.time()
@@ -101,7 +110,7 @@ def friday_status():
             asking = busy = done = None
             working, threads = 0, []
             for thread, updated_at, name, turn, status, started, completed, duration in rows:
-                card = {"title": (name.strip().splitlines() or [""])[0][:80], "where": "CODEX"}
+                card = {"id": thread, "title": (name.strip().splitlines() or [""])[0][:80], "where": "CODEX"}
                 question = friday_question(db, thread)
                 if question and now - question <= STALE:
                     # An open question outranks the work around it: that chat needs the user.
@@ -109,7 +118,8 @@ def friday_status():
                         asking = dict(card, state="waiting", ask="QUESTION", since=question)
                 elif status == "inProgress" and now - updated_at <= STALE:
                     working += 1
-                    threads.append(dict(card, verb=friday_verb(db, thread, turn), since=started))
+                    verb, kind = friday_work(db, thread, turn, card["title"])
+                    threads.append(dict(card, verb=verb, kind=kind, since=started))
                     busy = busy or dict(threads[-1], state="busy")
                 elif (status == "completed" and completed and now - completed <= DONE_HOLD
                       and (duration or 0) >= DONE_MIN_TURN * 1000):
@@ -131,30 +141,71 @@ def remote_command():
             "hermes-agent /opt/hermes/.venv/bin/python -uB "]
 
 
-def eve_record(reply):
-    """The remote reader answers each poll with one JSON object."""
-    record = json.loads(reply)
-    if not isinstance(record, dict) or record.get("state") not in STATES:
+def hermes_records(reply):
+    """The remote reader answers each poll with one JSON object per agent."""
+    records = json.loads(reply)
+    if not isinstance(records, dict) or any(
+            not isinstance(records.get(agent), dict) or records[agent].get("state") not in STATES for agent in AGENTS):
         raise ValueError("Unrecognized Hermes status")
+    return records
+
+
+def chats(record):
+    """How many chats a record says are still in a turn: the one it shows plus its "more"."""
+    return 1 + (record.get("more") or 0) if record["state"] in ("busy", "waiting") else 0
+
+
+def merged(hermes, codex):
+    """Friday works in Hermes and in Codex. Show whichever matters most: asking, then working, then done."""
+    records = (hermes, codex)
+    for state in ("waiting", "busy", "done"):
+        found = [record for record in records if record["state"] == state]
+        if found:
+            break
+    else:
+        return {"state": "unknown"} if any(r["state"] == "unknown" for r in records) else {"state": "idle"}
+    record = dict(max(found, key=lambda r: r.get("since") or 0))
+    if state == "done":
+        return record
+    record.pop("threads", None)
+    record.pop("more", None)
+    if state == "busy":
+        # Working chats in both apps take turns on the display, newest first.
+        threads = [thread for r in found for thread in (r.get("threads") or [
+            {key: r[key] for key in ("id", "title", "where", "verb", "kind", "since") if key in r}])]
+        threads.sort(key=lambda thread: thread.get("since") or 0, reverse=True)
+        if len(threads) > 1:
+            record["threads"] = threads[:4]
+    total = sum(chats(r) for r in records)
+    if total > 1:
+        record["more"] = total - 1
     return record
 
 
-def eve_status():
-    # All state reduction runs inside the owner's runtime; one small record crosses SSH.
+def combined(hermes):
+    return {"eve": hermes["eve"], "friday": merged(hermes["friday"], codex_status())}
+
+
+UNREACHABLE = {"eve": {"state": "unknown"}, "friday": {"state": "unknown"}}
+
+
+def current():
+    """One snapshot of both agents. All Hermes state reduction runs in its container; small records cross SSH."""
     try:
         command = remote_command()
         command[-1] += "-"
-        reply = subprocess.run(command, input=EVE_READER.read_bytes(), capture_output=True,
+        reply = subprocess.run(command, input=HERMES_READER.read_bytes(), capture_output=True,
                                timeout=4, check=True)
-        return eve_record(reply.stdout.decode("ascii"))
+        hermes = hermes_records(reply.stdout.decode("ascii"))
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
-        return {"state": "unknown"}
+        hermes = UNREACHABLE
+    return combined(hermes)
 
 
 @contextlib.contextmanager
-def eve_connection():
+def hermes_connection():
     command = remote_command()
-    command[-1] += "-c " + shlex.quote(EVE_READER.read_text()) + " --watch"
+    command[-1] += "-c " + shlex.quote(HERMES_READER.read_text()) + " --watch"
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, bufsize=0)
     try:
@@ -169,26 +220,25 @@ def eve_connection():
             proc.wait()
 
 
-def poll_eve(proc):
+def poll_hermes(proc):
     proc.stdin.write(b"poll\n")
     ready, _, _ = select.select([proc.stdout], [], [], 4)
     reply = proc.stdout.readline().decode("ascii") if ready else ""
     if not reply.strip():
         raise OSError("Hermes status reader disconnected")
-    return eve_record(reply)
+    return hermes_records(reply)
 
 
 def snapshots():
     """Yield a fresh snapshot per next() and close the SSH connection on close()."""
     while True:
         try:
-            with eve_connection() as proc:
+            with hermes_connection() as proc:
                 while True:
-                    eve = poll_eve(proc)
-                    yield {"friday": friday_status(), "eve": eve}
+                    yield combined(poll_hermes(proc))
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             # Yield once on failure. The next explicit poll opens a new connection.
-            yield {"friday": friday_status(), "eve": {"state": "unknown"}}
+            yield combined(UNREACHABLE)
 
 
 def watch(interval):
@@ -207,6 +257,6 @@ if __name__ == "__main__":
         if args.watch:
             watch(args.interval)
         else:
-            print(json.dumps({"friday": friday_status(), "eve": eve_status()}), flush=True)
+            print(json.dumps(current()), flush=True)
     except (KeyboardInterrupt, BrokenPipeError):
         sys.exit(0)

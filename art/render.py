@@ -6,15 +6,19 @@ Scenes: eve, friday, both, eve-wait, friday-wait, eve-done, friday-done, idle, s
 In "both", an entry with "ask" is that agent holding up her question while the other keeps working.
 Run with --spec and --out to draw one scene. Run without arguments to rebuild the sample artwork.
 The animation strips in sprites/ are cut from the sheets in source/ by sprites.py.
+
+A station with a painted loop in smooth/loops/ (smooth/BRIEF.md) plays that instead when one agent is working
+alone, at 80 ms a frame. --out is then written as a full-colour animated PNG, whatever the file is called.
 """
 import argparse
 import json
+import sys
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
 from idle import MONTHS, WEEKDAYS, idle_clock, twelve
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 from pixel_font import centre, clean, fit, label, right, width, wrap
 
 ROOT = Path(__file__).resolve().parent
@@ -80,12 +84,48 @@ STATIONS = {
     "helpers": ("DELEGATED",),
 }
 STATION = {verb: station for station, verbs in STATIONS.items() for verb in verbs}
-BEAT = 400                # milliseconds per frame. Every loop is four frames, so two loops share a screen in step
-BREAKS = ("chat", "chess")  # what the two do when neither is working. One scene per quarter hour
-BREAK_WINDOW = {"chat": 40, "chess": 64}  # where the wall is clearest behind each break scene
+BEAT = 400                # milliseconds per frame. Every pixel loop is four frames, so two loops share a screen in step
+LOOPS = ROOT / "smooth/loops"  # Friday's painted loops: <agent>-<station>-work.png and -habit.png
+FAST = 80                 # milliseconds per frame of a smooth loop; the room around it keeps BEAT
+ROUND = 4 * BEAT // FAST  # smooth frames in one round of the room's four beats; a loop lasts whole rounds
+SMOOTH_MAX = 110          # frames; the speaker's player holds about 150
+HOLD = 24                 # summed RGB change a moving pixel needs before it is redrawn
+# What the two do when neither is working: little stories by time of day, a new one every quarter hour.
+# Each needs a painted strip, smooth/loops/idle-<name>.png (smooth/breaks/BRIEF.md); one without is skipped.
+STORIES = ((5, 11, ("pastry", "heist")), (11, 18, ("pingpong", "plane", "checkmate")), (18, 22, ("film",)), (22, 29, ("blanket",)))
+WET = {"rain", "storm", "snow"}
+PACE = {"blanket": 100, "film": 100}  # milliseconds per frame for a story that needs more time than FAST gives it
+BREAKS = ("chat", "chess")  # the first two, in pixels: always in turn in the morning and evening
+BREAK_WINDOW = {"chat": 40, "chess": 64, "pingpong": 36, "blanket": 125, "plane": 36, "checkmate": 39, "pastry": 42, "heist": 42, "window": 66, "film": 125}  # left edge of the window, where the wall is clearest; 66 if not listed
 EVENTS = {"bell": "doorbell", "box": "package"}  # house notices the two act out together
 DUSK = {"wall": "#27305e", "lower": "#212952", "floor": "#181e40", "seam": "#2f3a70",
         "rail": "#071a44", "line": "#285aa4", "ink": "#c7f6ff", "soft": "#b3d6f7"}
+# The sky used to change only the window. Give daylight its own interior palette,
+# keeping the same rose / lilac / blue hues and leaving dusk, night and UI alone.
+DAY_ROOM = {
+    "friday": {"wall": "#cba1ad", "lower": "#ad808f", "floor": "#b593a2", "shadow": "#89616d"},
+    "eve": {"wall": "#b4a2c8", "lower": "#9483ac", "floor": "#aa97b4", "shadow": "#79658e"},
+    "lounge": {"wall": "#a5bad1", "lower": "#859dbb", "floor": "#a4b0c4", "seam": "#738ba9"},
+}
+# Lift sprite midtones gently in ambient daylight, without washing out highlights
+# or adding blur, new pixels, or a veil over the sky and text. Alpha stays exact.
+DAY_TONES = [round(255 * (value / 255) ** 0.74) for value in range(256)]
+
+
+def sky_light(sky):
+    return sky.get("light") if sky.get("light") in SKY else "day"
+
+
+def room_palette(theme, name, sky):
+    return dict(theme, **DAY_ROOM[name]) if sky_light(sky) == "day" else theme
+
+
+def room_sprite(picture, sky):
+    if sky_light(sky) != "day":
+        return picture
+    lit = picture.convert("RGB").point(DAY_TONES * 3).convert("RGBA")
+    lit.putalpha(picture.getchannel("A"))
+    return lit
 
 
 @lru_cache(maxsize=None)
@@ -96,6 +136,52 @@ def strip(name):
 def pose(name, index, frame_width=80, mirror=False):
     picture = strip(name).crop((index * frame_width, 0, (index + 1) * frame_width, 80))
     return ImageOps.mirror(picture) if mirror else picture
+
+
+def smooth_strip(name, across=80):
+    """One painted loop as frames 80 high and `across` wide, or nothing when there is no usable strip."""
+    try:
+        with Image.open(LOOPS / (name + ".png")) as source:
+            sheet = source.convert("RGBA")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, SyntaxError) as error:  # such as a strip still being copied in
+        print(f"Ignoring smooth loop {name}: {error}", file=sys.stderr)
+        return []
+    if sheet.height != 80 or sheet.width % across:
+        print(f"Ignoring smooth loop {name}: {sheet.width} x {sheet.height} is not a row of {across} x 80 frames", file=sys.stderr)
+        return []
+    return [sheet.crop((x, 0, x + across, 80)) for x in range(0, sheet.width, across)]
+
+
+def smooth_figures(name):
+    """Work, then the habit, then the resting pose until the room's beat comes round, so the loop has no seam."""
+    work = smooth_strip(name + "-work")
+    if not work:
+        return []
+    for figures in (work + smooth_strip(name + "-habit"), work):
+        length = -(-len(figures) // ROUND) * ROUND
+        if length <= SMOOTH_MAX:
+            return figures + [work[0]] * (length - len(figures))
+        print(f"Smooth loop {name} is too long: {len(figures)} frames", file=sys.stderr)
+    return []
+
+
+def shared_figures(name, asking):
+    """One agent's loop for the shared room, ending on the pose it started from, or nothing.
+
+    A question is her still. Otherwise a -shared strip drawn for half a screen, then her work loop alone: two
+    habits at once would double the upload, past anything the speaker has been shown to take (118 KB). So a work
+    loop that only closes through its habit, like the printer's, needs a -shared strip."""
+    figures = [] if asking else smooth_strip(name + "-shared")
+    figures = figures or smooth_strip(name + "-work")
+    return figures if figures and figures[0].tobytes() == figures[-1].tobytes() else []
+
+
+def fill_loop(figures, length):
+    """Whole plays of a loop, then its resting pose, for `length` frames."""
+    figures = figures * max(1, length // len(figures))
+    return figures + [figures[0]] * (length - len(figures))
 
 
 def walls(d, x0, x1, t, seam=None):
@@ -133,7 +219,7 @@ def window(im, box, sky, phase):
     """A window onto the real sky: the light outside follows the sun, and the weather is the weather."""
     x0, y0, x1, y1 = box
     w, h = x1 - x0 + 1, y1 - y0 + 1
-    light = sky.get("light") if sky.get("light") in SKY else "day"
+    light = sky_light(sky)
     weather = sky.get("weather") or "clear"
     grey = weather in ("cloudy", "fog", "rain", "pour", "storm")
     flash = weather == "storm" and phase % 2 == 0
@@ -257,30 +343,39 @@ def half_footer(d, x, t, entry, asking):
         label(d, x + 4, 111 + 8 * i, line, ink)
 
 
-def office(spec, phase):
-    """One frame of the office: one agent with the room to herself, or both with half each."""
+def office(spec, phase, figure=None):
+    """One frame of the office: one agent with the room to herself, or both with half each.
+
+    figure replaces the four-frame sprite: a picture for one agent alone, {agent: picture} for both."""
     scene = spec["scene"]
     shared = scene == "both"
     people = [("friday", 0, 80), ("eve", 80, 80)] if shared else [(scene.split("-")[0], 0, 160)]
     im = Image.new("RGB", (160, 128), "#11141e")
     d = ImageDraw.Draw(im)
     cast = []
+    sky, occasion = spec.get("sky") or {}, (spec.get("occasion") or {}).get("kind")
     for who, x0, span in people:
         entry = spec.get(who) or {}
         asking = bool(entry.get("ask")) if shared else scene.endswith("-wait")
         cast.append((who, x0, span, entry, asking, MOTIF[who]))
-        walls(d, x0, x0 + span - 1, MOTIF[who])
-    sky, occasion = spec.get("sky") or {}, (spec.get("occasion") or {}).get("kind")
+        walls(d, x0, x0 + span - 1, room_palette(MOTIF[who], who, sky))
     glass = (64, 25, 96, 39) if shared else (8, 27, 34, 45)  # the one clear patch of wall in each layout
     garland(d, occasion, phase, (glass[0], glass[2]))
     window(im, glass, sky, phase)
     d = ImageDraw.Draw(im)
     if not shared:
-        furnishings(d, cast[0][5])
+        who = cast[0][0]
+        furnishings(d, room_palette(MOTIF[who], who, sky))
     for who, x0, span, entry, asking, t in cast:
         loop = loop_for(entry, asking)
         # In the shared room the two face each other. A question card must stay readable, so it is never mirrored.
-        picture = pose(f"{who}-{loop}", phase, mirror=shared and who == "eve" and loop != "ask")
+        turned = shared and who == "eve" and loop != "ask"
+        smooth = figure.get(who) if isinstance(figure, dict) else figure
+        if smooth is not None:
+            picture = ImageOps.mirror(smooth) if turned else smooth
+        else:
+            picture = pose(f"{who}-{loop}", phase, mirror=turned)
+        picture = room_sprite(picture, sky)
         im.paste(picture, (x0 + (span - 80) // 2, 18), picture)
     d = ImageDraw.Draw(im)
     for who, x0, span, entry, asking, t in cast:
@@ -328,20 +423,112 @@ def office_frames(spec):
     return [office(spec, index) for index in range(4)], [BEAT] * 4
 
 
-def lounge(spec, when, index):
-    """Nobody is working: the two take a break together, and the footer keeps the time."""
+def change(a, b):
+    """How far each pixel differs between two pictures: its summed RGB difference, capped at 255."""
+    red, green, blue = ImageChops.difference(a, b).split()
+    return ImageChops.add(ImageChops.add(red, green), blue)
+
+
+def steady(pictures):
+    """Soft edges shimmer by a shade or two every frame, which would triple the upload.
+
+    Keep a pixel's shown colour until it has changed by more than HOLD, so no pixel is ever further off than
+    that. A pixel back at its colour in the first frame is always shown exactly, so a small drift cannot leave a
+    ghost on the resting pose and the loop closes on the picture it opened with."""
+    shown = [pictures[0]]
+    for picture in pictures[1:]:
+        moved = change(picture, shown[-1]).point([255 * (value > HOLD) for value in range(256)])
+        home = change(picture, pictures[0]).point([255] + [0] * 255)
+        frame = shown[-1].copy()
+        frame.paste(picture, mask=ImageChops.lighter(moved, home))
+        shown.append(frame)
+    return shown
+
+
+def break_now(spec, when):
+    """The break for this quarter hour: (name, painted). Neighbouring quarters differ if there is a choice.
+
+    spec["pick"] is a choice made with the joystick: [when it was first pushed, steps from the break showing then]."""
+    if spec.get("pick"):
+        pushed, steps = spec["pick"]
+        first = break_now(dict(spec, pick=None), datetime.fromtimestamp(pushed).astimezone())
+        names = [name for _, _, names in STORIES for name in names] + ["window"]
+        choice = [(name, True) for name in names if (LOOPS / f"idle-{name}.png").is_file()]
+        choice += [(name, False) for name in BREAKS]
+        return choice[(choice.index(first) + steps) % len(choice)]
+    if when.tzinfo is not None:
+        when = when.astimezone()
+    hour = when.hour if when.hour >= 5 else when.hour + 24
+    names = next(names for first, last, names in STORIES if first <= hour < last)
+    if (spec.get("sky") or {}).get("weather") in WET and hour < 22:
+        names = names + ("window",)
+    painted = [name for name in names if (LOOPS / f"idle-{name}.png").is_file()]
+    choice = [(name, True) for name in painted]
+    if not painted or (hour < 22 and (len(painted) < 2 or not 11 <= hour < 18)):   # late at night one quiet scene is enough
+        choice += [(name, False) for name in BREAKS]
+    return choice[(when.toordinal() * 96 + when.hour * 4 + when.minute // 15) % len(choice)]
+
+
+def smooth_break(spec, when):
+    """(frames, milliseconds) for this quarter hour's story, or None for one of the old breaks."""
+    name, painted = break_now(spec, when)
+    figures = smooth_strip("idle-" + name, 160) if painted else []
+    pace = PACE.get(name, FAST)
+    whole = 4 * BEAT // pace                                    # frames in one round of the room's four beats
+    length = -(-len(figures) // whole) * whole
+    if not figures or length > SMOOTH_MAX:
+        return None
+    figures += [figures[-1]] * (length - len(figures))
+    pictures = [lounge(spec, when, index * pace // BEAT % 4, (name, figure)) for index, figure in enumerate(figures)]
+    return steady(pictures), [pace] * length
+
+
+def smooth_frames(spec):
+    """(frames, milliseconds) when everyone in the room has a smooth loop for what she is doing, otherwise None."""
+    if spec["scene"] == "both":
+        cast = {}
+        for who in MOTIF:
+            entry = spec.get(who) or {}
+            cast[who] = shared_figures(f"{who}-{loop_for(entry, bool(entry.get('ask')))}", bool(entry.get("ask")))
+        if not all(cast.values()):                      # one painted, one pixelled would look like a mistake
+            return None
+        length = -(-max(map(len, cast.values())) // ROUND) * ROUND
+        if length > SMOOTH_MAX:
+            return None
+        cast = {who: fill_loop(figures, length) for who, figures in cast.items()}
+        pictures = [office(spec, index * FAST // BEAT % 4, {who: figures[index] for who, figures in cast.items()})
+                    for index in range(length)]
+        return steady(pictures), [FAST] * length
+    who, _, asking = spec["scene"].partition("-")
+    if who not in MOTIF or asking not in ("", "wait"):  # a done card is a still
+        return None
+    figures = smooth_figures(f"{who}-{loop_for(spec.get(who) or {}, bool(asking))}")
+    if not figures:
+        return None
+    pictures = [office(spec, index * FAST // BEAT % 4, figure) for index, figure in enumerate(figures)]
+    return steady(pictures), [FAST] * len(pictures)
+
+
+def lounge(spec, when, index, story=None):
+    """Nobody is working: the two take a break together, and the footer keeps the time.
+
+    story is (name, picture) for a painted break; otherwise one of the first two."""
     if when.tzinfo is not None:
         when = when.astimezone()
     t = DUSK
+    sky = spec.get("sky") or {}
+    room = room_palette(t, "lounge", sky)
     occasion = spec.get("occasion") or {}
     im = Image.new("RGB", (160, 128), "#11141e")
     d = ImageDraw.Draw(im)
-    walls(d, 0, 159, t, seam=t["seam"])
-    scene = BREAKS[(when.hour * 60 + when.minute) // 15 % len(BREAKS)]
-    x = BREAK_WINDOW[scene]
+    walls(d, 0, 159, room, seam=room["seam"])
+    scene = story[0] if story else break_now(spec, when)[0]
+    if not story and scene not in BREAKS:                       # its strip couldn't be used
+        scene = BREAKS[when.minute // 15 % len(BREAKS)]
+    x = BREAK_WINDOW.get(scene, 66)
     garland(d, occasion.get("kind"), index, (x, x + 28))
-    window(im, (x, 26, x + 28, 42), spec.get("sky") or {}, index)
-    picture = pose("idle-" + scene, index, frame_width=160)
+    window(im, (x, 26, x + 28, 42), sky, index)
+    picture = room_sprite(story[1] if story else pose("idle-" + scene, index, frame_width=160), sky)
     im.paste(picture, (0, 18), picture)
     d = ImageDraw.Draw(im)
     d.rectangle((0, 0, 79, 20), fill=MOTIF["friday"]["rail"])
@@ -369,14 +556,14 @@ def lounge(spec, when, index):
     return im
 
 
-def house_event(entry, phase, when):
+def house_event(entry, phase, when, figure=None):
     """A doorbell or a parcel: the two act it out in the house's own colours, with the news below."""
     t = HOUSE
     room = {"wall": "#16384a", "lower": "#102c3b", "floor": "#0a1c26", "shadow": t["line"]}
     im = Image.new("RGB", (160, 128), "#11141e")
     d = ImageDraw.Draw(im)
     walls(d, 0, 159, room)
-    picture = pose("event-" + EVENTS[entry.get("icon")], phase, frame_width=160)
+    picture = figure or pose("event-" + EVENTS[entry.get("icon")], phase, frame_width=160)
     im.paste(picture, (0, 18), picture)
     d = ImageDraw.Draw(im)
     d.rectangle((0, 0, 159, 20), fill=t["accent"])
@@ -389,6 +576,18 @@ def house_event(entry, phase, when):
         d.rectangle((0, 0, 159, 127), outline=t["light"])
         d.rectangle((1, 1, 158, 126), outline=t["light"])
     return im
+
+
+def smooth_event(spec, when):
+    """(frames, milliseconds) for a doorbell or a parcel with a painted strip, otherwise None."""
+    entry = spec.get("notice") or {}
+    figures = smooth_strip("event-" + EVENTS[entry["icon"]], 160) if entry.get("icon") in EVENTS else []
+    length = -(-len(figures) // ROUND) * ROUND
+    if not figures or length > SMOOTH_MAX:
+        return None
+    figures += [figures[-1]] * (length - len(figures))
+    pictures = [house_event(entry, index * FAST // BEAT % 4, when, figure) for index, figure in enumerate(figures)]
+    return pictures, [FAST] * length                            # drawn with few colours, so steady() has nothing to save
 
 
 # ---- The finished turn keeps the portrait: a face, a tick on her monitor, and how long ago.
@@ -518,6 +717,13 @@ def save_gif(imgs,path,durations):
 
 
 def save(spec,path,when=None):
+    painted={"idle":smooth_break,"notice":smooth_event}.get(spec["scene"])
+    smooth=painted(spec,when or datetime.now().astimezone()) if painted else smooth_frames(spec)
+    if smooth:
+        # A GIF's 256 colours would band the soft edges, so these travel as an animated PNG.
+        imgs,durations=smooth
+        imgs[0].save(path,format="PNG",save_all=True,append_images=imgs[1:],duration=durations,loop=0)
+        return
     imgs,durations=frames(spec,when)
     if len(imgs)==1: imgs[0].save(path)
     else: save_gif(imgs,path,durations)

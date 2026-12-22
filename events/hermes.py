@@ -1,25 +1,26 @@
-"""Run inside the existing Hermes owner. Return one small status record per poll to the Mac."""
+"""Run inside the Hermes container. Answer each poll from the Mac with one small status record per agent."""
 import asyncio
 import contextlib
 import json
+import re
 import select
 import sqlite3
 import sys
 import time
 from pathlib import Path
 
-# Personal clients on the default profile. Cron and agent workers have their own sources.
-SOURCES = {"desktop", "gui", "tui", "cli", "local", "telegram", "walkie", "api_server"}
-HOME = Path("/opt/data")
-PERSONAL = """s.archived=0 AND coalesce(s.profile_name,'default')='default'
+# Each agent's Hermes profile: its name in the sessions table and its home. One gateway serves both.
+PROFILES = {"eve": ("default", Path("/opt/data")), "friday": ("friday", Path("/opt/data/profiles/friday"))}
+# Personal clients. Cron, scheduled one-shots and agent workers have their own sources.
+SOURCES = ("desktop", "gui", "tui", "cli", "local", "walkie", "api_server")
+PERSONAL = """s.archived=0 AND coalesce(s.profile_name,'default')=?
           AND coalesce(s.created_source,s.source) NOT IN ('cron','subagent','tool','oneshot')
           AND s.source IN (""" + ",".join("?" for _ in SOURCES) + ")"
 FINAL = """role='assistant' AND finish_reason='stop' AND (tool_calls IS NULL OR tool_calls IN ('','[]'))
           AND coalesce(active,1)=1"""
 DONE_HOLD = 600     # keep "done" on screen this long after a turn ends
 DONE_MIN_TURN = 60  # and only for a turn long enough to have walked away from
-WHERE = {"desktop": "DESKTOP", "gui": "DESKTOP", "telegram": "TELEGRAM", "walkie": "WALKIE",
-         "tui": "TERMINAL", "cli": "TERMINAL", "local": "TERMINAL"}
+WHERE = {"desktop": "DESKTOP", "gui": "DESKTOP", "walkie": "WALKIE", "tui": "TERMINAL", "cli": "TERMINAL"}
 # Tool name -> the one word shown on the display. First match wins, so servers come before general words.
 VERBS = (
     (("tool_search", "tool_describe", "todo_list", "skills_list", "clarify"), None),  # bookkeeping keeps the last verb
@@ -43,6 +44,60 @@ VERBS = (
 )
 
 
+# Match normalized tool/server names, not call arguments. Domain tools anywhere
+# in the recent turn beat incidental shell/search steps; newest wins within a tier.
+DOMAIN_TOOLS = (
+    ("bookkeeping", r"lunch ?money|copilot ?(?:money|finance)|finances?|bookkeeping|cardpointers|reconcile purchases"),
+    ("mail", r"outlook|gmail|smtp|(?:list|read|search|send|draft|reply) (?:mail|email)"),
+    ("3dprinting", r"bambu(?:ddy|lab)?|openscad|3d print(?:ing|er)?|printer|orca ?slicer"),
+    ("smarthome", r"ha mcp|home ?assistant|homeclaw|homekit|alexa|zigbee2mqtt|mqtt|scrypted|frigate"),
+)
+GENERAL_TOOLS = (
+    ("technical", r"terminal|ssh|execute code|write file|file change|apply patch|patch|command execution|proxmox|unifi"),
+    ("research", r"web search|web extract"),
+)
+TITLE_KINDS = (
+    ("bookkeeping", r"finance|finances|financial|bookkeeping|budget|banking|lunch money|copilot money|reconciliation"),
+    ("mail", r"mail|e mail|emails?|inbox|outlook|gmail"),
+    ("3dprinting", r"3d print(?:ing|s|er|ers)?|bambu(?:ddy|lab)?|filament|slicer|openscad"),
+    ("smarthome", r"smart home|home ?assistant|homekit|homeclaw|alexa|zigbee|frigate"),
+    ("technical", r"technical|homelab|ssh|proxmox|unifi|docker|nas|firmware|networking|coding|debug(?:ging)?"),
+    ("research", r"research|look ?up|investigation|literature review"),
+)
+DOMAIN_TOOLS, GENERAL_TOOLS, TITLE_KINDS = (
+    tuple((kind, re.compile(r"\b(?:" + pattern + r")\b")) for kind, pattern in table)
+    for table in (DOMAIN_TOOLS, GENERAL_TOOLS, TITLE_KINDS)
+)
+
+
+def normalized(signal):
+    signal = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", signal or "")
+    return re.sub(r"[\W_]+", " ", signal.casefold())
+
+
+def match_kind(signal, table):
+    return next((kind for kind, pattern in table if pattern.search(signal)), None)
+
+
+def classify_kind(title, tools=()):
+    """Classify the newest-to-oldest tool signals for one turn, then its title."""
+    general = None
+    for name in tools:
+        signal = normalized(name)
+        domain = match_kind(signal, DOMAIN_TOOLS)
+        if domain:
+            return domain
+        general = general or match_kind(signal, GENERAL_TOOLS)
+    return general or match_kind(normalized(title), TITLE_KINDS) or "chat"
+
+
+class Agent:
+    """One agent's profile, its gateway connection and its grace timers."""
+
+    def __init__(self, profile, home):
+        self.profile, self.home, self.client, self.grace = profile, home, None, {}
+
+
 def terminal_message(db, sid):
     """Return (message id, time) only for an explicit final reply at this session's tail."""
     # Order by insertion so subsequent user input, a tool result or a new tool round
@@ -64,13 +119,13 @@ def terminal_message(db, sid):
     return None if newer_user else tail[:2]
 
 
-def database_evidence(db, working_ids, now=None):
+def database_evidence(db, profile, working_ids, now=None):
     """Compute facts for each active lease and reported working session in one snapshot."""
     db.execute("BEGIN")
     rows = db.execute("""
         SELECT l.conversation_id,l.acquired_at FROM session_turn_leases l
         JOIN sessions s ON s.id=l.conversation_id
-        WHERE l.expires_at > coalesce(?,unixepoch()) AND """ + PERSONAL, (now, *SOURCES))
+        WHERE l.expires_at > coalesce(?,unixepoch()) AND """ + PERSONAL, (now, profile, *SOURCES))
     acquired = dict(rows)
     active, completed, ambiguous = set(), set(), {}
     for sid in acquired.keys() | working_ids:
@@ -110,7 +165,11 @@ def call_names(raw):
         return []
     found = []
     for call in calls if isinstance(calls, list) else []:
+        if not isinstance(call, dict):
+            continue
         function = call.get("function") or {}
+        if not isinstance(function, dict):
+            continue
         names = [str(function.get("name") or "")]
         if names[0] == "tool_call":
             with contextlib.suppress(ValueError, AttributeError, TypeError):
@@ -121,8 +180,8 @@ def call_names(raw):
     return found
 
 
-def turn_detail(db, sid):
-    """(verb, time a clarify question was put to the user or None) for a session's newest turn."""
+def turn_detail(db, sid, title):
+    """(verb, kind, time the user was asked or None) for a session's newest turn."""
     last_stop = db.execute("SELECT coalesce(max(id),0) FROM messages WHERE session_id=? AND " + FINAL,
                            (sid,)).fetchone()[0]
     rows = db.execute("""
@@ -131,10 +190,12 @@ def turn_detail(db, sid):
           AND role IN ('assistant','tool') ORDER BY id DESC LIMIT 80
     """, (sid, last_stop))
     verb, asked, answered, newest_round = None, None, set(), True
+    names_seen = []
     for role, tool_calls, tool_name, tool_call_id, stamp in rows:
         if role == "tool":
             answered.add(tool_call_id)
             verb = verb or verb_for(tool_name)
+            names_seen.append(tool_name)
         else:
             calls = call_names(tool_calls)
             # Only the newest round of tool calls can still be waiting for its results.
@@ -146,39 +207,53 @@ def turn_detail(db, sid):
             for _, names in calls:
                 for name in names:
                     verb = verb or verb_for(name)
-        if verb and not newest_round:
-            break
-    return verb or "THINKING", asked
+                    names_seen.append(name)
+    return verb or "THINKING", classify_kind(title, names_seen), asked
+
+
+PROMPTS = "gateway.prompts.v1."      # state_meta keys, one per chat
 
 
 def session_card(db, sid):
     """The chat's title and where the latest message was typed. Titles are the only chat text that leaves."""
-    row = db.execute("SELECT title,source FROM sessions WHERE id=?", (sid,)).fetchone() or ("", "")
+    title, source, created = db.execute("SELECT title,source,created_source FROM sessions WHERE id=?",
+                                        (sid,)).fetchone() or ("", "", "")
     phone = db.execute("""
         SELECT coalesce(api_content,'') LIKE '%[Conduit: this message came from the user''s iPhone%'
         FROM messages WHERE session_id=? AND role='user' AND display_kind IS NULL
         ORDER BY id DESC LIMIT 1
     """, (sid,)).fetchone()
-    return {"title": (row[0] or "")[:80], "where": "IPHONE" if phone and phone[0] else WHERE.get(row[1], "")}
+    # A "local" session belongs to whichever client created it: the desktop app or a terminal.
+    client = created if source == "local" else source
+    return {"id": sid, "title": (title or "")[:80], "where": "IPHONE" if phone and phone[0] else WHERE.get(client, "")}
 
 
-def phone_prompt(now):
-    """(session id, asked at) for a confirm prompt Conduit is still showing on the phone, else None."""
+def open_approval(db, profile, now):
+    """(session id, asked at) for the newest command approval Hermes is still waiting on, else None.
+
+    Hermes keeps a small record of each prompt (ids and times, no command text) in state_meta."""
+    newest = None
     try:
-        prompts = json.loads((HOME / "conduit-present.json").read_text()).get("prompts", [])
-        waiting = [p for p in prompts if p.get("status") == "waiting" and p.get("expires_at", 0) > now]
-        newest = max(waiting, key=lambda p: p.get("created_at", 0))
-        return newest.get("session_id"), newest.get("created_at")
-    except (OSError, ValueError, AttributeError, TypeError):
-        return None
+        for sid, value in db.execute("""
+                SELECT s.id, m.value FROM state_meta m JOIN sessions s ON s.id=substr(m.key,?)
+                WHERE m.key >= ? AND m.key < ? AND """ + PERSONAL,
+                (len(PROMPTS) + 1, PROMPTS, PROMPTS[:-1] + "/", profile, *SOURCES)):
+            for prompt in json.loads(value):
+                if (prompt.get("kind") == "approval" and prompt.get("state") == "open"
+                        and (prompt.get("deadline_at") or 0) > now
+                        and (newest is None or prompt["created_at"] > newest[1])):
+                    newest = (sid, prompt["created_at"])
+    except (sqlite3.Error, ValueError, AttributeError, KeyError, TypeError):
+        return None                 # the gateway's own "waiting" still shows YOUR TURN
+    return newest
 
 
-def finished(db, now):
+def finished(db, profile, now):
     """(session id, finished at) for the newest long turn that ended recently and has not been opened since."""
     rows = db.execute("""
         SELECT m.session_id FROM messages m JOIN sessions s ON s.id=m.session_id
         WHERE m.id > (SELECT max(id) FROM messages) - 4000 AND m.timestamp > ? AND """ + PERSONAL + """
-        GROUP BY m.session_id""", (now - DONE_HOLD, *SOURCES)).fetchall()
+        GROUP BY m.session_id""", (now - DONE_HOLD, profile, *SOURCES)).fetchall()
     best = None
     for (sid,) in rows:
         tail = terminal_message(db, sid)
@@ -194,36 +269,37 @@ def finished(db, now):
     return best
 
 
-def describe(db, evidence, working_ids, now):
+def describe(db, agent, evidence, working_ids, now):
     """Candidate cards for whichever state the evidence resolves to."""
     active, completed, _, acquired = evidence
     cards = {"busy": None, "ask": None, "done": None}
     threads = []
     live = sorted(active | (working_ids - completed), key=lambda sid: acquired.get(sid, 0), reverse=True)
     for sid in live:
-        verb, asked = turn_detail(db, sid)
-        card = dict(session_card(db, sid), verb=verb, since=acquired.get(sid))
+        card = session_card(db, sid)
+        verb, kind, asked = turn_detail(db, sid, card["title"])
+        card.update(verb=verb, kind=kind, since=acquired.get(sid))
         if asked and not cards["ask"]:
             cards["ask"] = dict(card, ask="QUESTION", since=asked)
         cards["busy"] = cards["busy"] or card
         threads.append(card)
     cards["count"] = len(live)
     cards["threads"] = threads[:4]
-    prompt = phone_prompt(now)
+    prompt = open_approval(db, agent.profile, now)
     if prompt and not cards["ask"]:
-        cards["ask"] = dict(session_card(db, prompt[0]), ask="APPROVE?", since=prompt[1], where="IPHONE")
-    done = finished(db, now)
+        cards["ask"] = dict(session_card(db, prompt[0]), ask="APPROVE?", since=prompt[1])
+    done = finished(db, agent.profile, now)
     if done:
         cards["done"] = dict(session_card(db, done[0]), since=done[1])
     return cards
 
 
-def read_database(working_ids):
-    with sqlite3.connect((HOME / "state.db").as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
+def read_database(agent, working_ids):
+    with sqlite3.connect((agent.home / "state.db").as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         db.execute("PRAGMA query_only=on")
-        evidence = database_evidence(db, working_ids)
+        evidence = database_evidence(db, agent.profile, working_ids)
         try:
-            cards = describe(db, evidence, working_ids, time.time())
+            cards = describe(db, agent, evidence, working_ids, time.time())
         except (sqlite3.Error, ValueError, TypeError):
             cards = None  # the state word still stands without its detail
         return evidence, cards
@@ -280,24 +356,27 @@ def record_for(state, cards):
     return record
 
 
-async def connect(stack):
+async def attach(stack, agent):
     # Pass an existing endpoint explicitly: observing a stopped gateway must never start it.
     from tui_gateway.owner_forward import connect_owner, discover_owner
-    endpoint = await asyncio.to_thread(discover_owner, HOME)
-    return await stack.enter_async_context(connect_owner(HOME, endpoint))
-
-
-async def sample(client, grace):
     try:
-        rows = await owner_sessions(client) if client is not None else None
+        endpoint = await asyncio.wait_for(asyncio.to_thread(discover_owner, agent.home), timeout=2)
+        agent.client = await asyncio.wait_for(stack.enter_async_context(connect_owner(agent.home, endpoint)), timeout=2)
+    except Exception:
+        agent.client = None
+
+
+async def sample(agent):
+    try:
+        rows = await owner_sessions(agent.client) if agent.client is not None else None
     except Exception:
         rows = None
     try:
         working_ids = {sid for sid, status in rows or [] if sid and status == "working"}
-        evidence, cards = read_database(working_ids)
+        evidence, cards = read_database(agent, working_ids)
     except (sqlite3.Error, OSError):
         evidence = cards = None
-    return record_for(combine(rows, evidence, grace, time.monotonic()), cards)
+    return record_for(combine(rows, evidence, agent.grace, time.monotonic()), cards)
 
 
 def asked_to_poll():
@@ -308,16 +387,14 @@ def asked_to_poll():
 
 async def main():
     watch = "--watch" in sys.argv
-    grace = {}
+    agents = {name: Agent(*profile) for name, profile in PROFILES.items()}
     async with contextlib.AsyncExitStack() as stack:
-        try:
-            client = await asyncio.wait_for(connect(stack), timeout=2)
-        except Exception:
-            client = None
+        await asyncio.gather(*(attach(stack, agent) for agent in agents.values()))
         while not watch or await asyncio.to_thread(asked_to_poll):
-            record = await sample(client, grace)
-            print(json.dumps(record, separators=(",", ":")), flush=True)
-            if not watch or client is None or record["state"] == "unknown":
+            records = {name: await sample(agent) for name, agent in agents.items()}
+            print(json.dumps(records, separators=(",", ":")), flush=True)
+            if not watch or any(agent.client is None or records[name]["state"] == "unknown"
+                                for name, agent in agents.items()):
                 break  # the Mac reconnects on the next poll
 
 
